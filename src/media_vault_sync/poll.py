@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from azure.core.exceptions import AzureError, ResourceExistsError
@@ -135,7 +136,8 @@ def poll_once(
 
         seen = waiting = published = failed = 0
         now = clock()
-        with Ledger(config.ledger) as ledger:
+        poll_time = datetime.fromtimestamp(now, timezone.utc)
+        with Ledger(config.ledger, clock=lambda: poll_time) as ledger:
             try:
                 backup_stat = config.backup.stat()
                 backup_mtime: float | None = backup_stat.st_mtime

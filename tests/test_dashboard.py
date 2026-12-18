@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import threading
 import urllib.error
@@ -15,8 +16,15 @@ import pytest
 
 from media_vault_sync.cli import main
 from media_vault_sync.dashboard import create_dashboard_server
-from media_vault_sync.domain import CaptureTimeSource, Source, Status
+from media_vault_sync.domain import (
+    CaptureTimeSource,
+    Source,
+    Status,
+    TransientTransferError,
+)
 from media_vault_sync.ledger import Ledger
+from media_vault_sync.pipeline import list_items, run_once
+from media_vault_sync.poll import PollConfig, poll_once
 
 
 @contextmanager
@@ -31,6 +39,485 @@ def _running_dashboard(config: Path) -> Iterator[str]:
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_dashboard_migrates_legacy_ledger_without_losing_items(
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / "ledger.sqlite"
+    with sqlite3.connect(ledger_path) as database:
+        database.execute(
+            "CREATE TABLE items ("
+            "id TEXT PRIMARY KEY, source_id TEXT, source_path TEXT NOT NULL, "
+            "destination TEXT, staged_path TEXT, pending_path TEXT, status TEXT, "
+            "error TEXT, attempt_count INTEGER NOT NULL DEFAULT 0)"
+        )
+        database.execute(
+            "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-run",
+                "Phone-1",
+                "photo.jpg",
+                "archive/photo.jpg",
+                "/private/staging/photo.jpg",
+                "_pending/private-id/data",
+                "published",
+                None,
+                1,
+            ),
+        )
+
+    with Ledger(ledger_path):
+        pass
+
+    [item] = list_items(ledger_path)
+    assert item.id == "legacy-run"
+    assert item.source_id == "Phone-1"
+    assert item.source_path == "photo.jpg"
+    assert item.status == Status.PUBLISHED
+    assert item.attempt_started_at is None
+    assert item.state_changed_at is None
+
+
+class NoCloud:
+    def upload(self, path: Path, pending: str) -> None:
+        raise AssertionError("dashboard polling test must not upload")
+
+    def read_pending(self, pending: str) -> Iterator[bytes]:
+        raise AssertionError("dashboard polling test must not read Pending upload")
+
+    def read_archive(self, destination: str) -> Iterator[bytes]:
+        raise AssertionError("dashboard polling test must not read Cloud archive")
+
+    def publish(self, pending: str, destination: str) -> None:
+        raise AssertionError("dashboard polling test must not publish")
+
+    def publish_backup(self, pending: str, destination: str) -> None:
+        raise AssertionError("dashboard polling test must not publish a backup")
+
+
+class MemoryCloud:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def upload(self, path: Path, pending: str) -> None:
+        self.objects[pending] = path.read_bytes()
+
+    def read_pending(self, pending: str) -> Iterator[bytes]:
+        yield self.objects[pending]
+
+    def read_archive(self, destination: str) -> Iterator[bytes]:
+        yield self.objects[destination]
+
+    def publish(self, pending: str, destination: str) -> None:
+        self.objects[destination] = self.objects[pending]
+
+    def publish_backup(self, pending: str, destination: str) -> None:
+        self.objects[destination] = self.objects[pending]
+
+
+def test_dashboard_shows_first_poll_observation_as_waiting(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "photo.jpg").write_bytes(b"media")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    backup = tmp_path / "ledger.backup"
+    observed_at = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    poll_once(
+        PollConfig({"Phone-1": inbox}, staging, ledger, backup),
+        NoCloud(),
+        clock=lambda: observed_at.timestamp(),
+        notifier=lambda title, message: False,
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert document["items"]["status"] == "available"
+    assert document["items"]["total"] == 1
+    assert document["items"]["rows"] == [
+        {
+            "source_id": "Phone-1",
+            "relative_path": "photo.jpg",
+            "state": "waiting",
+            "state_label": "Waiting",
+            "changed_at": observed_at.isoformat(),
+            "attempt_count": 0,
+            "attempts": [],
+            "failure": None,
+            "destination": None,
+        }
+    ]
+
+
+def test_dashboard_preserves_published_progress_after_inbox_cleanup(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    media = inbox / "photo.jpg"
+    media.write_bytes(b"media")
+    staging = tmp_path / "staging"
+    ledger = tmp_path / "ledger.sqlite"
+    completed_at = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    run_once(
+        Source("Phone-1", inbox),
+        media,
+        staging,
+        ledger,
+        MemoryCloud(),
+        now=completed_at,
+    )
+    assert not media.exists()
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+        with urllib.request.urlopen(f"{url}/") as response:
+            page = response.read().decode()
+
+    [row] = document["items"]["rows"]
+    assert row["source_id"] == "Phone-1"
+    assert row["relative_path"] == "photo.jpg"
+    assert row["state"] == "published"
+    assert row["state_label"] == "Published"
+    assert row["changed_at"] == completed_at.isoformat()
+    assert row["attempt_count"] == 1
+    assert [event["state"] for event in row["attempts"][0]["history"]] == [
+        "staging",
+        "pending",
+        "published",
+    ]
+    assert all(
+        event["changed_at"] == completed_at.isoformat()
+        for event in row["attempts"][0]["history"]
+    )
+    assert row["destination"]
+    assert "Staging" in page
+    assert "Pending upload" in page
+    assert "Published" in page
+    payload = json.dumps(document)
+    assert str(staging) not in payload
+    assert "_pending/" not in payload
+
+
+def test_dashboard_preserves_failed_attempt_when_run_is_skipped(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    media = inbox / "photo.jpg"
+    media.write_bytes(b"media")
+    staging = tmp_path / "staging"
+    ledger = tmp_path / "ledger.sqlite"
+    failed_at = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    skipped_at = datetime(2024, 3, 4, 12, 45, tzinfo=timezone.utc)
+
+    class InvalidMediaCloud(MemoryCloud):
+        def upload(self, path: Path, pending: str) -> None:
+            if pending.endswith("/data"):
+                raise ValueError("invalid media")
+            super().upload(path, pending)
+
+    cloud = InvalidMediaCloud()
+    with pytest.raises(ValueError, match="invalid media"):
+        run_once(
+            Source("Phone-1", inbox),
+            media,
+            staging,
+            ledger,
+            cloud,
+            now=failed_at,
+        )
+    run_once(
+        Source("Phone-1", inbox),
+        media,
+        staging,
+        ledger,
+        cloud,
+        now=skipped_at,
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    [row] = document["items"]["rows"]
+    assert row["state"] == "skipped"
+    assert row["changed_at"] == skipped_at.isoformat()
+    assert row["attempt_count"] == 1
+    assert [event["state"] for event in row["attempts"][0]["history"]] == [
+        "staging",
+        "pending",
+        "failed",
+        "skipped",
+    ]
+    assert row["failure"] == ("Media requires manual attention; processing is skipped.")
+    assert row["attempts"][0]["history"][2]["failure"] == (
+        "Media requires manual attention."
+    )
+
+
+def test_dashboard_exposes_retry_time_for_transient_cooldown_skip(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    media = inbox / "photo.jpg"
+    media.write_bytes(b"media")
+    staging = tmp_path / "staging"
+    ledger = tmp_path / "ledger.sqlite"
+    failed_at = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    skipped_at = datetime(2024, 3, 4, 12, 31, tzinfo=timezone.utc)
+    retry_at = datetime(2024, 3, 4, 12, 45, tzinfo=timezone.utc).isoformat()
+
+    class OfflineCloud(MemoryCloud):
+        def upload(self, path: Path, pending: str) -> None:
+            if pending.endswith("/data"):
+                raise OSError("network unavailable")
+            super().upload(path, pending)
+
+    cloud = OfflineCloud()
+    with pytest.raises(TransientTransferError, match="network unavailable"):
+        run_once(
+            Source("Phone-1", inbox),
+            media,
+            staging,
+            ledger,
+            cloud,
+            now=failed_at,
+        )
+    run_once(
+        Source("Phone-1", inbox),
+        media,
+        staging,
+        ledger,
+        cloud,
+        now=skipped_at,
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    [row] = document["items"]["rows"]
+    assert row["state"] == "skipped"
+    assert row["failure"] == f"Transfer failed; retry is scheduled for {retry_at}."
+    assert row["attempts"][0]["retry_at"] == retry_at
+
+
+def test_dashboard_filters_latest_media_rows_without_counting_retries(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "phone-1"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger_path = tmp_path / "ledger.sqlite"
+
+    first = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    second = datetime(2024, 3, 4, 12, 45, tzinfo=timezone.utc)
+    with Ledger(ledger_path, clock=lambda: first) as ledger:
+        ledger.start(
+            "first-run",
+            Source("Phone-1", inbox),
+            "photo.jpg",
+            "2024/archive/photo.jpg",
+            staging / "first-run" / "photo.jpg",
+            "_pending/first/data",
+            first,
+            CaptureTimeSource.FILESYSTEM_MTIME,
+            1,
+        )
+        ledger.update("first-run", Status.PUBLISHED)
+    with Ledger(ledger_path, clock=lambda: second) as ledger:
+        ledger.start(
+            "second-run",
+            Source("Phone-1", inbox),
+            "photo.jpg",
+            "2024/archive/photo.jpg",
+            staging / "second-run" / "photo.jpg",
+            "_pending/second/data",
+            second,
+            CaptureTimeSource.FILESYSTEM_MTIME,
+            2,
+        )
+        ledger.update("second-run", Status.FAILED, "transfer failed")
+        ledger.start(
+            "other-run",
+            Source("Phone-2", inbox),
+            "other.jpg",
+            "2024/archive/other.jpg",
+            staging / "other-run" / "other.jpg",
+            "_pending/other/data",
+            second,
+            CaptureTimeSource.FILESYSTEM_MTIME,
+            1,
+        )
+        ledger.update("other-run", Status.PENDING)
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger_path)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+        f'Phone-2 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            all_document = json.loads(response.read())
+            all_rows = all_document["items"]["rows"]
+        query = "source=Phone-1&state=failed&search=PHOTO&sort=newest"
+        with urllib.request.urlopen(f"{url}/api/status?{query}") as response:
+            filtered = json.loads(response.read())["items"]
+
+    assert [(row["source_id"], row["relative_path"]) for row in all_rows] == [
+        ("Phone-1", "photo.jpg"),
+        ("Phone-2", "other.jpg"),
+    ]
+    assert all_rows[0]["attempt_count"] == 2
+    assert len(all_rows[0]["attempts"]) == 2
+    assert all_document["sources"][0]["ledger"] == {
+        "status": "available",
+        "total": 1,
+        "by_status": {"failed": 1},
+    }
+    assert filtered["total"] == 1
+    assert filtered["rows"][0]["source_id"] == "Phone-1"
+    assert filtered["rows"][0]["state"] == "failed"
+    assert filtered["filters"] == {
+        "source": "Phone-1",
+        "state": "failed",
+        "search": "PHOTO",
+        "sort": "newest",
+    }
+
+
+def test_dashboard_marks_unsupported_stable_file_for_attention(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    unsupported = inbox / "notes.txt"
+    unsupported.write_text("review me")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    backup = tmp_path / "ledger.backup"
+    poll_config = PollConfig({"Phone-1": inbox}, staging, ledger, backup)
+    first_poll = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    second_poll = datetime(2024, 3, 4, 12, 45, tzinfo=timezone.utc)
+    poll_once(
+        poll_config,
+        NoCloud(),
+        clock=lambda: first_poll.timestamp(),
+        notifier=lambda title, message: False,
+    )
+    poll_once(
+        poll_config,
+        NoCloud(),
+        clock=lambda: second_poll.timestamp(),
+        notifier=lambda title, message: False,
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    [row] = document["items"]["rows"]
+    assert row["relative_path"] == "notes.txt"
+    assert row["state"] == "failed"
+    assert row["state_label"] == "Failed"
+    assert row["changed_at"] == second_poll.isoformat()
+    assert row["attempt_count"] == 0
+    assert row["failure"] == "Unsupported stable item requires manual review."
+    assert document["sources"][0]["status"] == "degraded"
+
+
+def test_dashboard_displays_unknown_future_state_as_unrecognized(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger_path = tmp_path / "ledger.sqlite"
+    changed_at = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc).isoformat()
+    with Ledger(ledger_path):
+        pass
+    with sqlite3.connect(ledger_path) as database:
+        database.execute(
+            "INSERT INTO items "
+            "(id, source_id, source_path, destination, status, attempt_count, "
+            "attempt_started_at, state_changed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "future-run",
+                "Phone-1",
+                "photo.jpg",
+                "archive/photo.jpg",
+                "awaiting-orbit",
+                1,
+                changed_at,
+                changed_at,
+            ),
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger_path)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    [row] = document["items"]["rows"]
+    assert row["state"] == "unrecognized"
+    assert row["state_label"] == "Unrecognized"
+    assert row["state_detail"] == "awaiting-orbit"
+    assert document["sources"][0]["status"] == "degraded"
 
 
 def test_dashboard_cli_prints_exact_url_without_opening_browser(
@@ -242,7 +729,6 @@ def test_dashboard_reports_partial_source_health_without_sensitive_details(
         str(staging),
         "_pending",
         "private-hash",
-        "photo.jpg",
     ):
         assert private_value not in payload
 

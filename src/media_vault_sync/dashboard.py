@@ -8,13 +8,30 @@ import stat
 import tomllib
 import webbrowser as webbrowser
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from .domain import MEDIA_EXTENSIONS
-from .ledger import LedgerUnavailableError, aggregate_status_counts
+from .domain import MEDIA_EXTENSIONS, parse_instant
+from .ledger import (
+    IntakeObservation,
+    LedgerUnavailableError,
+    ProgressAttempt,
+    ProgressSnapshot,
+    ProgressTransition,
+    read_progress,
+)
+
+_STATE_LABELS = {
+    "staging": "Staging",
+    "pending": "Pending upload",
+    "failed": "Failed",
+    "skipped": "Skipped",
+    "waiting": "Waiting",
+    "published": "Published",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +55,14 @@ class PathHealth:
     directory: bool | None
     readable: bool
     media_files: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardFilters:
+    source: str = ""
+    state: str = ""
+    search: str = ""
+    sort: str = "newest"
 
 
 def _config(config_path: Path) -> DashboardConfig:
@@ -111,6 +136,180 @@ def _inspect_path(path: Path, *, writable: bool = False) -> PathHealth:
     return PathHealth(True, True, True, media_files)
 
 
+def _failure_summary(
+    state: str,
+    failure_kind: str | None,
+    next_retry_at: str | None,
+) -> str | None:
+    if state not in {"failed", "skipped"}:
+        return None
+    if failure_kind == "transient":
+        if next_retry_at is not None:
+            return f"Transfer failed; retry is scheduled for {next_retry_at}."
+        return "Transfer failed; retry remains pending."
+    if failure_kind == "permanent":
+        return (
+            "Media requires manual attention; processing is skipped."
+            if state == "skipped"
+            else "Media requires manual attention."
+        )
+    if failure_kind == "unknown":
+        return "Unsupported stable item requires manual review."
+    return "Failure details are unavailable."
+
+
+def _public_state(state: str) -> tuple[str, str]:
+    if state in _STATE_LABELS:
+        return state, _STATE_LABELS[state]
+    return "unrecognized", "Unrecognized"
+
+
+def _transition_dict(transition: ProgressTransition) -> dict[str, object]:
+    raw_state = transition.state
+    state, state_label = _public_state(raw_state)
+    value: dict[str, object] = {
+        "state": state,
+        "state_label": state_label,
+        "changed_at": transition.changed_at,
+        "failure": _failure_summary(
+            raw_state, transition.failure_kind, transition.next_retry_at
+        ),
+    }
+    if raw_state not in _STATE_LABELS:
+        value["state_detail"] = raw_state
+    return value
+
+
+def _attempt_dict(attempt: ProgressAttempt, number: int) -> dict[str, object]:
+    raw_state = attempt.state
+    state, state_label = _public_state(raw_state)
+    value: dict[str, object] = {
+        "number": number,
+        "state": state,
+        "state_label": state_label,
+        "started_at": attempt.started_at,
+        "changed_at": attempt.changed_at,
+        "failure": _failure_summary(
+            raw_state, attempt.failure_kind, attempt.next_retry_at
+        ),
+        "retry_at": attempt.next_retry_at,
+        "destination": attempt.destination,
+        "history": [_transition_dict(item) for item in attempt.transitions],
+    }
+    if raw_state not in _STATE_LABELS:
+        value["state_detail"] = raw_state
+    return value
+
+
+def _timestamp(value: str | None) -> datetime:
+    return parse_instant(value) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _relative_observation(
+    config: DashboardConfig, observation: IntakeObservation
+) -> str | None:
+    source = next(
+        (
+            configured
+            for configured in config.sources
+            if configured.source_id == observation.source_id
+        ),
+        None,
+    )
+    if source is None or source.inbox is None:
+        return None
+    try:
+        return (
+            Path(observation.path)
+            .resolve(strict=False)
+            .relative_to(source.inbox.resolve(strict=False))
+            .as_posix()
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _progress_rows(
+    config: DashboardConfig,
+    progress: ProgressSnapshot,
+    filters: DashboardFilters,
+) -> list[dict[str, object]]:
+    grouped: dict[tuple[str, str], list[ProgressAttempt]] = {}
+    for attempt in progress.attempts:
+        grouped.setdefault((attempt.source_id, attempt.source_path), []).append(attempt)
+
+    rows: dict[tuple[str, str], dict[str, object]] = {}
+    for (source_id, relative_path), attempts in grouped.items():
+        latest = attempts[-1]
+        raw_state = latest.state
+        state, state_label = _public_state(raw_state)
+        row: dict[str, object] = {
+            "source_id": source_id,
+            "relative_path": relative_path or "(unavailable)",
+            "state": state,
+            "state_label": state_label,
+            "changed_at": latest.changed_at,
+            "attempt_count": len(attempts),
+            "attempts": [
+                _attempt_dict(attempt, number)
+                for number, attempt in enumerate(attempts, start=1)
+            ],
+            "failure": _failure_summary(
+                raw_state, latest.failure_kind, latest.next_retry_at
+            ),
+            "destination": latest.destination,
+        }
+        if raw_state not in _STATE_LABELS:
+            row["state_detail"] = raw_state
+        rows[(source_id, relative_path)] = row
+
+    for observation in progress.observations:
+        observed_path = _relative_observation(config, observation)
+        if observed_path is None:
+            continue
+        key = (observation.source_id, observed_path)
+        current = rows.get(key)
+        if current is not None and _timestamp(observation.observed_at) <= _timestamp(
+            cast(str | None, current["changed_at"])
+        ):
+            continue
+        state = "waiting"
+        failure: str | None = None
+        if observation.stable_runs >= 2 and observation.failure_kind is not None:
+            state = "failed"
+            failure = _failure_summary(state, observation.failure_kind, None)
+        row = {
+            "source_id": observation.source_id,
+            "relative_path": observed_path,
+            "state": state,
+            "state_label": _STATE_LABELS[state],
+            "changed_at": observation.observed_at,
+            "attempt_count": len(cast(list[object], current["attempts"]))
+            if current is not None
+            else 0,
+            "attempts": current["attempts"] if current is not None else [],
+            "failure": failure,
+            "destination": current["destination"] if current is not None else None,
+        }
+        rows[key] = row
+
+    source_filter = filters.source.casefold()
+    state_filter = filters.state.casefold()
+    search_filter = filters.search.casefold()
+    result = [
+        row
+        for row in rows.values()
+        if (not source_filter or str(row["source_id"]).casefold() == source_filter)
+        and (not state_filter or str(row["state"]).casefold() == state_filter)
+        and (not search_filter or search_filter in str(row["relative_path"]).casefold())
+    ]
+    result.sort(
+        key=lambda row: _timestamp(cast(str | None, row["changed_at"])),
+        reverse=filters.sort != "oldest",
+    )
+    return result
+
+
 def _overall_status(
     config: DashboardConfig,
     sources: list[dict[str, object]],
@@ -133,17 +332,32 @@ def _overall_status(
     return "healthy"
 
 
-def dashboard_status(config_path: Path) -> dict[str, object]:
+def dashboard_status(
+    config_path: Path, filters: DashboardFilters = DashboardFilters()
+) -> dict[str, object]:
     config = _config(config_path)
     if config.ledger is None:
-        ledger_status, ledger_counts = "unavailable", {}
+        ledger_status = "unavailable"
+        progress = ProgressSnapshot((), ())
     else:
         try:
-            ledger_counts = aggregate_status_counts(config.ledger)
+            progress = read_progress(config.ledger)
         except LedgerUnavailableError:
-            ledger_status, ledger_counts = "unavailable", {}
+            ledger_status = "unavailable"
+            progress = ProgressSnapshot((), ())
         else:
             ledger_status = "available"
+    all_item_rows = _progress_rows(config, progress, DashboardFilters())
+    ledger_counts: dict[str, dict[str, int]] = {}
+    for row in all_item_rows:
+        source_counts = ledger_counts.setdefault(str(row["source_id"]), {})
+        state = str(row["state"])
+        source_counts[state] = source_counts.get(state, 0) + 1
+    degraded_sources = {
+        str(row["source_id"])
+        for row in all_item_rows
+        if row["state"] in {"failed", "skipped", "unrecognized"}
+    }
 
     sources: list[dict[str, object]] = []
     for configured in config.sources:
@@ -160,7 +374,13 @@ def dashboard_status(config_path: Path) -> dict[str, object]:
         )
         if not path_health.directory or not path_health.readable:
             source_status = "unavailable"
-        elif ledger_status != "available" or by_status.get("failed", 0):
+        elif (
+            ledger_status != "available"
+            or configured.source_id in degraded_sources
+            or any(
+                state not in {"staging", "pending", "published"} for state in by_status
+            )
+        ):
             source_status = "degraded"
         else:
             source_status = "healthy"
@@ -211,6 +431,7 @@ def dashboard_status(config_path: Path) -> dict[str, object]:
     )
     if not config.available:
         config_status = "unavailable"
+    item_rows = _progress_rows(config, progress, filters)
     return {
         "config": {"status": config_status, "issues": list(config.issues)},
         "overall": {
@@ -218,6 +439,17 @@ def dashboard_status(config_path: Path) -> dict[str, object]:
         },
         "sources": sources,
         "storage": storage,
+        "items": {
+            "status": ledger_status,
+            "total": len(item_rows),
+            "rows": item_rows,
+            "filters": {
+                "source": filters.source,
+                "state": filters.state,
+                "search": filters.search,
+                "sort": filters.sort,
+            },
+        },
     }
 
 
@@ -226,6 +458,9 @@ def _render_dashboard(status: dict[str, object]) -> str:
     config = cast(dict[str, object], status["config"])
     sources = cast(list[dict[str, object]], status["sources"])
     storage = cast(dict[str, dict[str, object]], status["storage"])
+    items = cast(dict[str, object], status["items"])
+    item_rows = cast(list[dict[str, object]], items["rows"])
+    active_filters = cast(dict[str, str], items["filters"])
 
     source_cards = []
     for source in sources:
@@ -242,6 +477,51 @@ def _render_dashboard(status: dict[str, object]) -> str:
         )
     if not source_cards:
         source_cards.append("<p>No Source Inbox health is available.</p>")
+
+    media_rows = []
+    for row in item_rows:
+        attempts = cast(list[dict[str, object]], row["attempts"])
+        attempt_rows = []
+        for attempt in attempts:
+            changes = cast(list[dict[str, object]], attempt["history"])
+            change_rows = "".join(
+                "<li>"
+                f"{html.escape(str(change['state_label']))} at "
+                f"{html.escape(str(change['changed_at']))}"
+                "</li>"
+                for change in changes
+            )
+            attempt_rows.append(
+                f"<li>Attempt {html.escape(str(attempt['number']))}: "
+                f"{html.escape(str(attempt['state_label']))}"
+                f" at {html.escape(str(attempt['changed_at']))}"
+                f"<ul>{change_rows}</ul>"
+                f"{
+                    '<div>' + html.escape(str(attempt['failure'])) + '</div>'
+                    if attempt['failure'] is not None
+                    else ''
+                }</li>"
+            )
+        history = (
+            f"<details><summary>{len(attempts)} attempt(s)</summary>"
+            f"<ol>{''.join(attempt_rows)}</ol></details>"
+            if attempts
+            else "0 attempts"
+        )
+        media_rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(row['source_id']))}</td>"
+            f"<td class='path'>{html.escape(str(row['relative_path']))}</td>"
+            f"<td>{html.escape(str(row['state_label']))}</td>"
+            f"<td>{html.escape(str(row['changed_at']))}</td>"
+            f"<td>{html.escape(str(row['attempt_count']))}</td>"
+            f"<td>{html.escape(str(row['failure']))}</td>"
+            f"<td class='path'>{html.escape(str(row['destination']))}</td>"
+            f"<td>{history}</td>"
+            "</tr>"
+        )
+    if not media_rows:
+        media_rows.append("<tr><td colspan='8'>No matching media progress.</td></tr>")
 
     storage_cards = "".join(
         "<li>"
@@ -277,7 +557,25 @@ dt {{ font-weight: 600; }}
 <p>Configuration: <strong>{html.escape(str(config["status"]))}</strong></p>
 <h2>Operational storage</h2><ul>{storage_cards}</ul>
 </header>
-<main><h2>Source Inboxes</h2><section class="sources">{"".join(source_cards)}</section></main>
+<main>
+<h2>Source Inboxes</h2>
+<section class="sources">{"".join(source_cards)}</section>
+<h2>Media progress</h2>
+<form method="get">
+<label>Source <input name="source" value="{html.escape(active_filters["source"])}"></label>
+<label>State <input name="state" value="{html.escape(active_filters["state"])}"></label>
+<label>Relative path <input name="search" value="{html.escape(active_filters["search"])}"></label>
+<label>Sort <select name="sort">
+<option value="newest"{" selected" if active_filters["sort"] != "oldest" else ""}>Newest first</option>
+<option value="oldest"{" selected" if active_filters["sort"] == "oldest" else ""}>Oldest first</option>
+</select></label>
+<button type="submit">Apply</button>
+</form>
+<table>
+<thead><tr><th>Source</th><th>Relative path</th><th>State</th><th>Last change</th><th>Attempts</th><th>Failure</th><th>Cloud archive destination</th><th>History</th></tr></thead>
+<tbody>{"".join(media_rows)}</tbody>
+</table>
+</main>
 <footer><h2>Configuration issues</h2><ul>{issue_list}</ul></footer>
 </body>
 </html>
@@ -323,11 +621,24 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def _respond(self, *, head_only: bool) -> None:
-        path = urlsplit(self.path).path
+        split_url = urlsplit(self.path)
+        path = split_url.path
         if path not in {"/", "/api/status"}:
             self.send_error(404)
             return
-        status = dashboard_status(self.server.config_path)
+        parameters = parse_qs(split_url.query, keep_blank_values=True)
+
+        def parameter(name: str, default: str = "") -> str:
+            values = parameters.get(name)
+            return values[0] if values else default
+
+        filters = DashboardFilters(
+            source=parameter("source"),
+            state=parameter("state"),
+            search=parameter("search"),
+            sort=parameter("sort", "newest"),
+        )
+        status = dashboard_status(self.server.config_path, filters)
         if path == "/api/status":
             body = json.dumps(status, separators=(",", ":")).encode("utf-8")
             content_type = "application/json; charset=utf-8"

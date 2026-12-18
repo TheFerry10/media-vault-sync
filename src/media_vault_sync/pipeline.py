@@ -174,11 +174,22 @@ def run_once(
     current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     destination = ""
     try:
-        with Ledger(ledger) as db:
+
+        def transition_clock() -> datetime:
+            return (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        with Ledger(ledger, clock=transition_clock) as db:
             _reconcile(db, staging, cloud)
             previous = db.latest(source.id, source_path)
             if not retry and previous is not None and previous.status == Status.FAILED:
                 if previous.failure_kind == FailureKind.PERMANENT:
+                    db.record_transition(
+                        previous.id,
+                        Status.SKIPPED,
+                        previous.error,
+                        previous.failure_kind,
+                        previous.next_retry_at,
+                    )
                     backup_stale = _refresh_backup(ledger, cloud)
                     return Result(
                         Status.SKIPPED,
@@ -190,6 +201,13 @@ def run_once(
                     previous.next_retry_at is not None
                     and current_time < datetime.fromisoformat(previous.next_retry_at)
                 ):
+                    db.record_transition(
+                        previous.id,
+                        Status.SKIPPED,
+                        previous.error,
+                        previous.failure_kind,
+                        previous.next_retry_at,
+                    )
                     backup_stale = _refresh_backup(ledger, cloud)
                     return Result(
                         Status.SKIPPED,

@@ -146,6 +146,14 @@ contents, contact Azure, upload or publish data, or expose credentials, hashes,
 EXIF/GPS data, absolute Staging paths, or Pending upload internals. The browser
 page uses embedded HTML and CSS with no CDN or external browser-facing service.
 
+The media-progress table merges durable ledger attempts with current polling
+observations. It shows one latest row per Source-relative path, preserves
+Published history after local cleanup, and keeps Staging, Pending upload,
+Waiting, Skipped, Failed, and Published distinct. Retry attempts remain
+available in each row's history instead of appearing as duplicate files. Use
+the page controls or `/api/status` query parameters (`source`, `state`,
+`search`, and `sort=newest|oldest`) to filter and sort rows.
+
 ## Development
 
 CI runs the lint, formatting, type, and test checks on pull requests and
