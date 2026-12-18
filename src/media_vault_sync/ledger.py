@@ -82,6 +82,19 @@ class ProgressSnapshot:
     observations: tuple[IntakeObservation, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PollRun:
+    id: str
+    started_at: str
+    finished_at: str | None
+    seen: int
+    waiting: int
+    published: int
+    failed: int
+    outcome: str
+    diagnostic: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -115,6 +128,15 @@ class Ledger:
                 "failure_kind TEXT, failure_since REAL, notified INTEGER NOT NULL DEFAULT 0, "
                 "observed_at TEXT, "
                 "PRIMARY KEY (source_id, path))"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS poll_runs ("
+                "id TEXT PRIMARY KEY, started_at TEXT NOT NULL, "
+                "finished_at TEXT, seen INTEGER NOT NULL DEFAULT 0, "
+                "waiting INTEGER NOT NULL DEFAULT 0, "
+                "published INTEGER NOT NULL DEFAULT 0, "
+                "failed INTEGER NOT NULL DEFAULT 0, "
+                "outcome TEXT NOT NULL, diagnostic TEXT NOT NULL)"
             )
             columns = {
                 row[1] for row in self.db.execute("PRAGMA table_info(items)").fetchall()
@@ -240,6 +262,48 @@ class Ledger:
         changed_at = self.clock().astimezone(timezone.utc).isoformat()
         self._record_transition(
             run_id, status, changed_at, error, failure_kind, next_retry_at
+        )
+        self.db.commit()
+
+    def start_poll_run(self, run_id: str, started_at: datetime) -> None:
+        self.db.execute(
+            "INSERT INTO poll_runs "
+            "(id, started_at, finished_at, seen, waiting, published, failed, "
+            "outcome, diagnostic) VALUES (?, ?, NULL, 0, 0, 0, 0, ?, ?)",
+            (
+                run_id,
+                started_at.astimezone(timezone.utc).isoformat(),
+                "running",
+                "in_progress",
+            ),
+        )
+        self.db.commit()
+
+    def finish_poll_run(
+        self,
+        run_id: str,
+        finished_at: datetime,
+        *,
+        seen: int,
+        waiting: int,
+        published: int,
+        failed: int,
+        outcome: str,
+        diagnostic: str,
+    ) -> None:
+        self.db.execute(
+            "UPDATE poll_runs SET finished_at = ?, seen = ?, waiting = ?, "
+            "published = ?, failed = ?, outcome = ?, diagnostic = ? WHERE id = ?",
+            (
+                finished_at.astimezone(timezone.utc).isoformat(),
+                seen,
+                waiting,
+                published,
+                failed,
+                outcome,
+                diagnostic,
+                run_id,
+            ),
         )
         self.db.commit()
 
@@ -440,6 +504,62 @@ def aggregate_status_counts(path: Path) -> dict[str, dict[str, int]]:
         source_counts = counts.setdefault(str(source_id), {})
         source_counts[str(status)] = int(count)
     return counts
+
+
+def list_poll_runs(path: Path, limit: int = 50) -> list[PollRun]:
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True) as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(poll_runs)")
+            }
+            required = {
+                "id",
+                "started_at",
+                "finished_at",
+                "seen",
+                "waiting",
+                "published",
+                "failed",
+                "outcome",
+                "diagnostic",
+            }
+            if not required.issubset(columns):
+                raise LedgerUnavailableError("Poll history is unavailable.")
+            rows = connection.execute(
+                "SELECT id, started_at, finished_at, seen, waiting, published, "
+                "failed, outcome, diagnostic FROM poll_runs "
+                "ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                (min(max(limit, 0), 50),),
+            ).fetchall()
+            return [
+                PollRun(
+                    str(run_id),
+                    str(started_at),
+                    str(finished_at) if finished_at is not None else None,
+                    int(str(seen)),
+                    int(str(waiting)),
+                    int(str(published)),
+                    int(str(failed)),
+                    str(outcome),
+                    str(diagnostic),
+                )
+                for (
+                    run_id,
+                    started_at,
+                    finished_at,
+                    seen,
+                    waiting,
+                    published,
+                    failed,
+                    outcome,
+                    diagnostic,
+                ) in rows
+            ]
+    except LedgerUnavailableError:
+        raise
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        raise LedgerUnavailableError("Poll history is unavailable.") from exc
 
 
 def read_progress(path: Path) -> ProgressSnapshot:

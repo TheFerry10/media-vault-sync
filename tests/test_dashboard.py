@@ -18,12 +18,13 @@ from media_vault_sync.cli import main
 from media_vault_sync.dashboard import create_dashboard_server
 from media_vault_sync.domain import (
     CaptureTimeSource,
+    Result,
     Source,
     Status,
     TransientTransferError,
 )
-from media_vault_sync.ledger import Ledger
-from media_vault_sync.pipeline import list_items, run_once
+from media_vault_sync.ledger import Ledger, list_poll_runs
+from media_vault_sync.pipeline import Cloud, list_items, run_once
 from media_vault_sync.poll import PollConfig, poll_once
 
 
@@ -69,6 +70,7 @@ def test_dashboard_migrates_legacy_ledger_without_losing_items(
 
     with Ledger(ledger_path):
         pass
+    assert list_poll_runs(ledger_path) == []
 
     [item] = list_items(ledger_path)
     assert item.id == "legacy-run"
@@ -964,3 +966,170 @@ def test_dashboard_marks_read_only_staging_as_unavailable(
 
     assert document["storage"]["staging"]["status"] == "unavailable"
     assert document["overall"]["status"] == "degraded"
+
+
+def test_dashboard_displays_latest_fifty_poll_runs_newest_first(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    backup = tmp_path / "ledger.backup"
+    backup.touch()
+    poll_config = PollConfig({"Phone-1": inbox}, staging, ledger, backup)
+    times = iter(
+        value
+        for run_number in range(55)
+        for value in (1000.0 + run_number * 2, 1001.0 + run_number * 2)
+    )
+    for _ in range(55):
+        poll_once(
+            poll_config,
+            NoCloud(),
+            clock=lambda: next(times),
+            notifier=lambda title, message: False,
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+        with urllib.request.urlopen(f"{url}/") as response:
+            page = response.read().decode()
+
+    assert document["poll_runs"]["status"] == "available"
+    assert document["poll_runs"]["total"] == 50
+    assert len(document["poll_runs"]["rows"]) == 50
+    assert (
+        document["poll_runs"]["rows"][0]["started_at"]
+        == datetime.fromtimestamp(1108, timezone.utc).isoformat()
+    )
+    assert (
+        document["poll_runs"]["rows"][-1]["started_at"]
+        == datetime.fromtimestamp(1010, timezone.utc).isoformat()
+    )
+    assert all(row["outcome"] == "completed" for row in document["poll_runs"]["rows"])
+    assert document["poll_runs"]["rows"][0]["id"] in page
+
+
+def test_dashboard_marks_missing_poll_run_schema_unavailable(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    with Ledger(ledger):
+        pass
+    with sqlite3.connect(ledger) as database:
+        database.execute("DROP TABLE poll_runs")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert document["poll_runs"] == {
+        "status": "unavailable",
+        "total": 0,
+        "rows": [],
+    }
+    assert document["overall"]["status"] == "degraded"
+
+
+def test_dashboard_marks_malformed_poll_run_values_unavailable(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    with Ledger(ledger) as database:
+        database.start_poll_run(
+            "bad-run", datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+        )
+    with sqlite3.connect(ledger) as database:
+        database.execute(
+            "UPDATE poll_runs SET seen = 'not-an-integer' WHERE id = 'bad-run'"
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert document["poll_runs"]["status"] == "unavailable"
+    assert document["overall"]["status"] == "degraded"
+
+
+def test_dashboard_poll_history_exposes_only_safe_run_summary(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    media = inbox / "private-photo.jpg"
+    media.write_bytes(b"media")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    backup = tmp_path / "ledger.backup"
+    backup.touch()
+    poll_config = PollConfig({"Phone-1": inbox}, staging, ledger, backup)
+    poll_once(
+        poll_config,
+        NoCloud(),
+        clock=lambda: 100,
+        notifier=lambda title, message: False,
+    )
+
+    def runner(
+        source: Source, path: Path, staging: Path, ledger_path: Path, cloud: Cloud
+    ) -> Result:
+        raise ValueError("secret raw exception payload")
+
+    poll_once(
+        poll_config,
+        NoCloud(),
+        clock=lambda: 101,
+        notifier=lambda title, message: False,
+        runner=runner,
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            history = json.loads(response.read())["poll_runs"]
+
+    payload = json.dumps(history)
+    assert history["rows"][0]["diagnostic"] == "completed_with_item_failures"
+    assert history["rows"][0]["failed"] == 1
+    assert media.name not in payload
+    assert "secret raw exception payload" not in payload

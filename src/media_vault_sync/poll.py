@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -128,16 +129,40 @@ def poll_once(
     clock: Clock = time.time,
     runner: Runner = _run_once,
 ) -> PollSummary:
+    started_epoch = clock()
+    started_at = datetime.fromtimestamp(started_epoch, timezone.utc)
+    run_id = uuid.uuid4().hex
     lock_path = config.ledger.with_suffix(config.ledger.suffix + ".lock")
     with exclusive_lock(lock_path) as acquired:
         if not acquired:
             logger.warning("poll skipped because another run is active")
+            finished_at = datetime.fromtimestamp(clock(), timezone.utc)
+            with Ledger(config.ledger, clock=lambda: started_at) as ledger:
+                try:
+                    ledger.start_poll_run(run_id, started_at)
+                    ledger.finish_poll_run(
+                        run_id,
+                        finished_at,
+                        seen=0,
+                        waiting=0,
+                        published=0,
+                        failed=0,
+                        outcome="overlap",
+                        diagnostic="another_poll_active",
+                    )
+                except sqlite3.Error:
+                    logger.exception("overlap poll history could not be recorded")
             return PollSummary(overlap=True)
 
         seen = waiting = published = failed = 0
-        now = clock()
-        poll_time = datetime.fromtimestamp(now, timezone.utc)
-        with Ledger(config.ledger, clock=lambda: poll_time) as ledger:
+        now = started_epoch
+        with Ledger(config.ledger, clock=lambda: started_at) as ledger:
+            try:
+                ledger.start_poll_run(run_id, started_at)
+                poll_history_started = True
+            except sqlite3.Error:
+                poll_history_started = False
+                logger.exception("poll history could not be started")
             try:
                 backup_stat = config.backup.stat()
                 backup_mtime: float | None = backup_stat.st_mtime
@@ -226,6 +251,26 @@ def poll_once(
                         published += 1
 
         summary = PollSummary(seen, waiting, published, failed)
+        finished_at = datetime.fromtimestamp(clock(), timezone.utc)
+        with Ledger(config.ledger, clock=lambda: finished_at) as ledger:
+            if poll_history_started:
+                try:
+                    ledger.finish_poll_run(
+                        run_id,
+                        finished_at,
+                        seen=summary.seen,
+                        waiting=summary.waiting,
+                        published=summary.published,
+                        failed=summary.failed,
+                        outcome="completed",
+                        diagnostic=(
+                            "completed_with_item_failures"
+                            if summary.failed
+                            else "completed_cleanly"
+                        ),
+                    )
+                except sqlite3.Error:
+                    logger.exception("poll history could not be completed")
         logger.info(
             "poll complete: seen=%d waiting=%d published=%d failed=%d",
             summary.seen,

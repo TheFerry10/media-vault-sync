@@ -21,6 +21,7 @@ from .ledger import (
     ProgressAttempt,
     ProgressSnapshot,
     ProgressTransition,
+    list_poll_runs,
     read_progress,
 )
 
@@ -347,6 +348,17 @@ def dashboard_status(
             progress = ProgressSnapshot((), ())
         else:
             ledger_status = "available"
+    if config.ledger is None:
+        poll_run_status = "unavailable"
+        poll_runs = []
+    else:
+        try:
+            poll_runs = list_poll_runs(config.ledger)
+        except LedgerUnavailableError:
+            poll_run_status = "unavailable"
+            poll_runs = []
+        else:
+            poll_run_status = "available"
     all_item_rows = _progress_rows(config, progress, DashboardFilters())
     ledger_counts: dict[str, dict[str, int]] = {}
     for row in all_item_rows:
@@ -432,10 +444,13 @@ def dashboard_status(
     if not config.available:
         config_status = "unavailable"
     item_rows = _progress_rows(config, progress, filters)
+    overall_status = _overall_status(config, sources, storage)
+    if overall_status == "healthy" and poll_run_status != "available":
+        overall_status = "degraded"
     return {
         "config": {"status": config_status, "issues": list(config.issues)},
         "overall": {
-            "status": _overall_status(config, sources, storage),
+            "status": overall_status,
         },
         "sources": sources,
         "storage": storage,
@@ -450,6 +465,24 @@ def dashboard_status(
                 "sort": filters.sort,
             },
         },
+        "poll_runs": {
+            "status": poll_run_status,
+            "total": len(poll_runs),
+            "rows": [
+                {
+                    "id": run.id,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "seen": run.seen,
+                    "waiting": run.waiting,
+                    "published": run.published,
+                    "failed": run.failed,
+                    "outcome": run.outcome,
+                    "diagnostic": run.diagnostic,
+                }
+                for run in poll_runs
+            ],
+        },
     }
 
 
@@ -461,6 +494,8 @@ def _render_dashboard(status: dict[str, object]) -> str:
     items = cast(dict[str, object], status["items"])
     item_rows = cast(list[dict[str, object]], items["rows"])
     active_filters = cast(dict[str, str], items["filters"])
+    poll_runs = cast(dict[str, object], status["poll_runs"])
+    poll_rows = cast(list[dict[str, object]], poll_runs["rows"])
 
     source_cards = []
     for source in sources:
@@ -522,6 +557,22 @@ def _render_dashboard(status: dict[str, object]) -> str:
         )
     if not media_rows:
         media_rows.append("<tr><td colspan='8'>No matching media progress.</td></tr>")
+    recent_runs = "".join(
+        "<tr>"
+        f"<td class='path'>{html.escape(str(run['id']))}</td>"
+        f"<td>{html.escape(str(run['started_at']))}</td>"
+        f"<td>{html.escape(str(run['finished_at']))}</td>"
+        f"<td>{html.escape(str(run['outcome']))}</td>"
+        f"<td>{html.escape(str(run['seen']))}</td>"
+        f"<td>{html.escape(str(run['waiting']))}</td>"
+        f"<td>{html.escape(str(run['published']))}</td>"
+        f"<td>{html.escape(str(run['failed']))}</td>"
+        f"<td>{html.escape(str(run['diagnostic']))}</td>"
+        "</tr>"
+        for run in poll_rows
+    )
+    if not recent_runs:
+        recent_runs = "<tr><td colspan='9'>No recent poll history available.</td></tr>"
 
     storage_cards = "".join(
         "<li>"
@@ -574,6 +625,12 @@ dt {{ font-weight: 600; }}
 <table>
 <thead><tr><th>Source</th><th>Relative path</th><th>State</th><th>Last change</th><th>Attempts</th><th>Failure</th><th>Cloud archive destination</th><th>History</th></tr></thead>
 <tbody>{"".join(media_rows)}</tbody>
+</table>
+<h2>Recent poll runs</h2>
+<p>Status: {html.escape(str(poll_runs["status"]))}</p>
+<table>
+<thead><tr><th>Run ID</th><th>Started</th><th>Finished</th><th>Outcome</th><th>Seen</th><th>Waiting</th><th>Published</th><th>Failed</th><th>Summary</th></tr></thead>
+<tbody>{recent_runs}</tbody>
 </table>
 </main>
 <footer><h2>Configuration issues</h2><ul>{issue_list}</ul></footer>

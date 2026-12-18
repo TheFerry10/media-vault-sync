@@ -154,6 +154,12 @@ available in each row's history instead of appearing as duplicate files. Use
 the page controls or `/api/status` query parameters (`source`, `state`,
 `search`, and `sort=newest|oldest`) to filter and sort rows.
 
+Recent poll evidence is retained in the local ledger. The dashboard shows the
+latest 50 runs newest first with start/finish times and seen, Waiting, Published,
+and Failed counts. Completed runs remain distinct from overlap events; an
+item-level failure produces a completed-with-item-failures summary without
+exposing filenames or raw exception details.
+
 ## Development
 
 CI runs the lint, formatting, type, and test checks on pull requests and
