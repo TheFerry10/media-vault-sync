@@ -36,6 +36,10 @@ _ITEM_COLUMNS = (
 )
 
 
+class LedgerUnavailableError(RuntimeError):
+    pass
+
+
 class Ledger:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -301,6 +305,24 @@ def list_failed_items(path: Path) -> list[LedgerItem]:
         source_path = item.source_path or item.destination
         latest[(item.source_id, source_path)] = item
     return [item for item in latest.values() if item.status == Status.FAILED]
+
+
+def aggregate_status_counts(path: Path) -> dict[str, dict[str, int]]:
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+        with sqlite3.connect(uri, uri=True) as connection:
+            rows = connection.execute(
+                "SELECT source_id, status, COUNT(*) FROM items "
+                "GROUP BY source_id, status"
+            ).fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        raise LedgerUnavailableError("Ledger status is unavailable.") from exc
+
+    counts: dict[str, dict[str, int]] = {}
+    for source_id, status, count in rows:
+        source_counts = counts.setdefault(str(source_id), {})
+        source_counts[str(status)] = int(count)
+    return counts
 
 
 def _ledger_item(row: tuple[object, ...]) -> LedgerItem:

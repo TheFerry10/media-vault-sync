@@ -52,6 +52,8 @@ uv run media-vault-sync --config /path/to/config.toml process
 uv run media-vault-sync --config /path/to/config.toml status
 uv run media-vault-sync --config /path/to/config.toml review
 uv run media-vault-sync --config /path/to/config.toml retry Phone-1 photo.jpg
+uv run media-vault-sync dashboard --config /path/to/config.toml
+uv run media-vault-sync dashboard --config /path/to/config.toml --open
 ```
 
 The item path is relative to the selected Inbox. Supported photo/video
@@ -123,6 +125,26 @@ before replacing the prior backup. If refresh fails, the previous backup stays
 intact and the operation reports `backup_stale`; media processing is not halted.
 Manual SMB changes are outside the automated append-only guarantee. Validate
 actual Azure costs before provisioning recovery protection.
+
+## Local dashboard
+
+`dashboard` starts a foreground HTTP server and prints the exact URL it serves.
+It binds to `127.0.0.1:8765` by default; use `--port` to select another port.
+The optional `--host` accepts only loopback addresses. `--open` launches the
+printed URL in the default browser, while the default command never opens one.
+Stop the foreground server with `Ctrl-C`.
+
+The self-contained page and `/api/status` JSON route report each configured
+Source Inbox, its path and readability, its media-file count, and aggregate
+ledger status. Staging and the ledger are shown separately as operational
+storage. Missing or unreadable Inboxes, invalid configuration values, and
+unavailable ledger state are reported as unavailable or degraded; one failed
+Inbox does not hide the others.
+
+The dashboard is read-only. It does not create or change the ledger, read media
+contents, contact Azure, upload or publish data, or expose credentials, hashes,
+EXIF/GPS data, absolute Staging paths, or Pending upload internals. The browser
+page uses embedded HTML and CSS with no CDN or external browser-facing service.
 
 ## Development
 
