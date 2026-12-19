@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from azure.core.exceptions import ResourceExistsError
 
 from media_vault_sync.domain import Result, Source, Status
+from media_vault_sync.ledger import Ledger, list_poll_runs
 from media_vault_sync.locking import exclusive_lock
 from media_vault_sync.pipeline import Cloud
 from media_vault_sync.poll import PollConfig, poll_once
@@ -69,6 +72,129 @@ def test_item_is_processed_only_after_two_matching_polls(tmp_path: Path) -> None
     second = poll_once(config, FakeCloud(), runner=runner)
     assert second.published == 1
     assert calls == ["photo.jpg"]
+
+
+def test_poll_run_records_deterministic_completion_summary(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    item = config.sources["Phone-1"] / "photo.jpg"
+    item.write_bytes(b"media")
+    poll_once(config, FakeCloud(), clock=lambda: 100)
+    times = iter((110.0, 115.0))
+
+    def runner(
+        source: Source, path: Path, staging: Path, ledger: Path, cloud: Cloud
+    ) -> Result:
+        return Result(Status.PUBLISHED, "archive-path")
+
+    poll_once(
+        config,
+        FakeCloud(),
+        clock=lambda: next(times),
+        runner=runner,
+    )
+
+    first, second = list_poll_runs(config.ledger)
+    assert first.started_at == datetime.fromtimestamp(110, timezone.utc).isoformat()
+    assert first.finished_at == datetime.fromtimestamp(115, timezone.utc).isoformat()
+    assert first.outcome == "completed"
+    assert first.diagnostic == "completed_cleanly"
+    assert (first.seen, first.waiting, first.published, first.failed) == (1, 0, 1, 0)
+    assert second.started_at == datetime.fromtimestamp(100, timezone.utc).isoformat()
+    assert second.outcome == "completed"
+
+
+def test_poll_run_records_item_failure_as_completed_run(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    item = config.sources["Phone-1"] / "photo.jpg"
+    item.write_bytes(b"media")
+    first_times = iter((100.0, 101.0))
+    poll_once(config, FakeCloud(), clock=lambda: next(first_times))
+    second_times = iter((110.0, 115.0))
+
+    def runner(
+        source: Source, path: Path, staging: Path, ledger: Path, cloud: Cloud
+    ) -> Result:
+        raise ValueError("private runner detail")
+
+    poll_once(
+        config,
+        FakeCloud(),
+        clock=lambda: next(second_times),
+        runner=runner,
+    )
+
+    [run, _waiting] = list_poll_runs(config.ledger)
+    assert run.outcome == "completed"
+    assert run.diagnostic == "completed_with_item_failures"
+    assert (run.seen, run.waiting, run.published, run.failed) == (1, 0, 0, 1)
+    assert "private runner detail" not in run.diagnostic
+
+
+def test_poll_run_records_overlap_without_processing_claim(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    lock_path = config.ledger.with_suffix(".sqlite.lock")
+    times = iter((100.0, 105.0))
+
+    with exclusive_lock(lock_path) as acquired:
+        assert acquired
+        summary = poll_once(config, FakeCloud(), clock=lambda: next(times))
+
+    assert summary.overlap
+    [run] = list_poll_runs(config.ledger)
+    assert run.outcome == "overlap"
+    assert run.diagnostic == "another_poll_active"
+    assert (run.seen, run.waiting, run.published, run.failed) == (0, 0, 0, 0)
+
+
+def test_poll_history_write_failure_does_not_stop_processing(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    item = config.sources["Phone-1"] / "photo.jpg"
+    item.write_bytes(b"media")
+    with Ledger(config.ledger):
+        pass
+    with sqlite3.connect(config.ledger) as database:
+        database.execute("DROP TABLE poll_runs")
+        database.execute(
+            "CREATE TABLE poll_runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL)"
+        )
+    calls: list[str] = []
+
+    def runner(
+        source: Source, path: Path, staging: Path, ledger: Path, cloud: Cloud
+    ) -> Result:
+        calls.append(path.name)
+        return Result(Status.PUBLISHED, "archive-path")
+
+    waiting = poll_once(config, FakeCloud(), runner=runner, clock=lambda: 100)
+    published = poll_once(config, FakeCloud(), runner=runner, clock=lambda: 101)
+
+    assert waiting.waiting == 1
+    assert published.published == 1
+    assert calls == ["photo.jpg"]
+
+
+def test_overlap_history_write_failure_preserves_overlap_result(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    with Ledger(config.ledger):
+        pass
+    with sqlite3.connect(config.ledger) as database:
+        database.execute("DROP TABLE poll_runs")
+        database.execute(
+            "CREATE TABLE poll_runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL)"
+        )
+    lock_path = config.ledger.with_suffix(".sqlite.lock")
+
+    with exclusive_lock(lock_path) as acquired:
+        assert acquired
+        summary = poll_once(config, FakeCloud(), clock=lambda: 100)
+
+    assert summary.overlap
 
 
 def test_changed_snapshot_restarts_the_stability_count(tmp_path: Path) -> None:

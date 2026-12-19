@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import subprocess
@@ -12,17 +13,40 @@ from pathlib import Path
 
 from azure.core.exceptions import AzureError
 
+from .dashboard import serve_dashboard
 from .exiftool import ExifTool
 from .locking import exclusive_lock
 from .pipeline import Source, list_failed_items, list_items, run_inbox, run_once
 from .poll import PollConfig, poll_once
 
 
+def _loopback_address(value: str) -> str:
+    if value == "localhost":
+        return value
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid bind address: {value}") from exc
+    if not address.is_loopback:
+        raise argparse.ArgumentTypeError("bind address must be loopback-only")
+    return value
+
+
+def _valid_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid port: {value}") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Process Inbox media and manage archive retries"
     )
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     ingest = commands.add_parser("run-once")
     ingest.add_argument("source")
@@ -34,11 +58,33 @@ def main() -> int:
     commands.add_parser("process")
     commands.add_parser("status")
     commands.add_parser("review")
+    dashboard = commands.add_parser("dashboard")
+    dashboard.add_argument("--config", dest="dashboard_config", type=Path)
+    dashboard.add_argument("--host", type=_loopback_address, default="127.0.0.1")
+    dashboard.add_argument("--port", type=_valid_port, default=8765)
+    dashboard.add_argument("--open", action="store_true")
     args = parser.parse_args()
+
+    config_path = (
+        args.dashboard_config
+        if args.command == "dashboard" and args.dashboard_config is not None
+        else args.config
+    )
+    if config_path is None:
+        parser.error("--config is required")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        with args.config.open("rb") as stream:
+        if args.command == "dashboard":
+            serve_dashboard(
+                config_path,
+                args.host,
+                args.port,
+                open_browser=args.open,
+            )
+            return 0
+
+        with config_path.open("rb") as stream:
             config = tomllib.load(stream)
         ledger = Path(config["ledger"])
         if args.command == "status":

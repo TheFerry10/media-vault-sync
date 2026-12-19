@@ -4,7 +4,7 @@ import hashlib
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 from time import struct_time
@@ -114,6 +114,8 @@ class LedgerItem:
     content_hash: str | bytes | None
     capture_time: str | None
     capture_time_source: CaptureTimeSource | None
+    attempt_started_at: str | None
+    state_changed_at: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +160,28 @@ def parse_source_timestamp(value: str) -> datetime | None:
         return datetime.fromisoformat(normalized).replace(tzinfo=None)
     except ValueError:
         return None
+
+
+def parse_instant(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_unix_microseconds(value: str | None) -> datetime | None:
+    if value is None or value in {"", "n/a"}:
+        return None
+    try:
+        microseconds = int(value)
+    except ValueError:
+        return None
+    return datetime.fromtimestamp(microseconds / 1_000_000, timezone.utc)
 
 
 def whatsapp_filename_time(filename: str) -> datetime | None:
