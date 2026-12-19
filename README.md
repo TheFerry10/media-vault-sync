@@ -160,6 +160,15 @@ and Failed counts. Completed runs remain distinct from overlap events; an
 item-level failure produces a completed-with-item-failures summary without
 exposing filenames or raw exception details.
 
+The scheduler card reads the local user timer and oneshot service state through
+non-interactive `systemctl --user` commands. It shows the timer as Scheduled,
+Disabled, Available, or Unavailable, reports the next schedule and last service
+result, and probes the pipeline lock by briefly acquiring it rather than
+assuming a lock file means work is active. A recent completed poll is Healthy;
+an enabled timer with no sufficiently recent completion becomes Overdue after
+about 30 minutes. A held lock is shown as Poll active while completed history
+and item-level failures remain visible separately.
+
 ## Development
 
 CI runs the lint, formatting, type, and test checks on pull requests and

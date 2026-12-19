@@ -532,34 +532,69 @@ def list_poll_runs(path: Path, limit: int = 50) -> list[PollRun]:
                 "ORDER BY started_at DESC, rowid DESC LIMIT ?",
                 (min(max(limit, 0), 50),),
             ).fetchall()
-            return [
-                PollRun(
-                    str(run_id),
-                    str(started_at),
-                    str(finished_at) if finished_at is not None else None,
-                    int(str(seen)),
-                    int(str(waiting)),
-                    int(str(published)),
-                    int(str(failed)),
-                    str(outcome),
-                    str(diagnostic),
-                )
-                for (
-                    run_id,
-                    started_at,
-                    finished_at,
-                    seen,
-                    waiting,
-                    published,
-                    failed,
-                    outcome,
-                    diagnostic,
-                ) in rows
-            ]
+            return [_poll_run(row) for row in rows]
     except LedgerUnavailableError:
         raise
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
         raise LedgerUnavailableError("Poll history is unavailable.") from exc
+
+
+def latest_completed_poll(path: Path) -> PollRun | None:
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True) as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(poll_runs)")
+            }
+            required = {
+                "id",
+                "started_at",
+                "finished_at",
+                "seen",
+                "waiting",
+                "published",
+                "failed",
+                "outcome",
+                "diagnostic",
+            }
+            if not required.issubset(columns):
+                raise LedgerUnavailableError("Poll history is unavailable.")
+            row = connection.execute(
+                "SELECT id, started_at, finished_at, seen, waiting, published, "
+                "failed, outcome, diagnostic FROM poll_runs "
+                "WHERE outcome = 'completed' AND finished_at IS NOT NULL "
+                "ORDER BY finished_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            return _poll_run(row) if row is not None else None
+    except LedgerUnavailableError:
+        raise
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        raise LedgerUnavailableError("Poll history is unavailable.") from exc
+
+
+def _poll_run(row: tuple[object, ...]) -> PollRun:
+    (
+        run_id,
+        started_at,
+        finished_at,
+        seen,
+        waiting,
+        published,
+        failed,
+        outcome,
+        diagnostic,
+    ) = row
+    return PollRun(
+        str(run_id),
+        str(started_at),
+        str(finished_at) if finished_at is not None else None,
+        int(str(seen)),
+        int(str(waiting)),
+        int(str(published)),
+        int(str(failed)),
+        str(outcome),
+        str(diagnostic),
+    )
 
 
 def read_progress(path: Path) -> ProgressSnapshot:

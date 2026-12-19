@@ -7,6 +7,7 @@ import socket
 import stat
 import tomllib
 import webbrowser as webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,12 +19,16 @@ from .domain import MEDIA_EXTENSIONS, parse_instant
 from .ledger import (
     IntakeObservation,
     LedgerUnavailableError,
+    PollRun,
     ProgressAttempt,
     ProgressSnapshot,
     ProgressTransition,
+    latest_completed_poll,
     list_poll_runs,
     read_progress,
 )
+from .locking import is_lock_active
+from .systemd import LocalSystemd, SystemdReader, SystemdState
 
 _STATE_LABELS = {
     "staging": "Staging",
@@ -64,6 +69,10 @@ class DashboardFilters:
     state: str = ""
     search: str = ""
     sort: str = "newest"
+
+
+SchedulerClock = Callable[[], datetime]
+LockProbe = Callable[[Path], bool]
 
 
 def _config(config_path: Path) -> DashboardConfig:
@@ -333,8 +342,124 @@ def _overall_status(
     return "healthy"
 
 
+def _scheduler_status(
+    config: DashboardConfig,
+    latest_run: PollRun | None,
+    poll_run_status: str,
+    systemd: SystemdReader,
+    lock_probe: LockProbe,
+    clock: SchedulerClock,
+) -> dict[str, object]:
+    now = clock().astimezone(timezone.utc)
+    try:
+        systemd_state = systemd.read()
+    except (OSError, RuntimeError):
+        systemd_state = SystemdState(
+            "unavailable",
+            None,
+            None,
+            "unavailable",
+            None,
+            ("Scheduler state could not be read.",),
+        )
+
+    lock_status = "unavailable"
+    lock_issues: list[str] = []
+    if config.ledger is not None:
+        try:
+            lock_status = (
+                "active"
+                if lock_probe(config.ledger.with_suffix(config.ledger.suffix + ".lock"))
+                else "unlocked"
+            )
+        except OSError:
+            lock_issues.append("Pipeline lock state could not be read.")
+
+    latest_completed: dict[str, object] | None = None
+    if latest_run is not None and latest_run.finished_at is not None:
+        finished_at = parse_instant(latest_run.finished_at)
+        latest_completed = {
+            "id": latest_run.id,
+            "outcome": latest_run.outcome,
+            "diagnostic": latest_run.diagnostic,
+            "finished_at": latest_run.finished_at,
+            "age_seconds": int(max(0, (now - finished_at).total_seconds()))
+            if finished_at is not None
+            else None,
+        }
+
+    latest_age = (
+        latest_completed.get("age_seconds") if latest_completed is not None else None
+    )
+    dependencies_available = (
+        systemd_state.timer_status != "unavailable"
+        and systemd_state.service_status == "available"
+        and poll_run_status == "available"
+        and lock_status != "unavailable"
+    )
+    service_failed = systemd_state.last_service_result not in {None, "success"}
+
+    timer_scheduled = (
+        systemd_state.timer_status == "enabled"
+        and systemd_state.timer_active is True
+        and systemd_state.next_poll_at is not None
+    )
+    if systemd_state.timer_status in {"disabled", "available"}:
+        status, state, state_label = "disabled", "disabled", "Disabled"
+    elif not dependencies_available:
+        status, state, state_label = "unavailable", "unavailable", "Unavailable"
+    elif service_failed:
+        status, state, state_label = "failed", "failed", "Failed"
+    elif lock_status == "active":
+        status, state, state_label = "healthy", "active", "Poll active"
+    elif not timer_scheduled:
+        status, state, state_label = "warning", "unavailable", "Unavailable"
+    elif not isinstance(latest_age, int) or latest_age > 30 * 60:
+        status, state, state_label = "warning", "overdue", "Overdue"
+    else:
+        status, state, state_label = "healthy", "idle", "Idle"
+
+    if lock_status == "active":
+        state, state_label = "active", "Poll active"
+
+    issues = list(systemd_state.issues)
+    issues.extend(lock_issues)
+    if poll_run_status != "available":
+        issues.append("Recent poll history is unavailable.")
+    return {
+        "status": status,
+        "state": state,
+        "state_label": state_label,
+        "timer": {
+            "status": systemd_state.timer_status,
+            "label": (
+                "Scheduled"
+                if timer_scheduled
+                else "Enabled, not scheduled"
+                if systemd_state.timer_status == "enabled"
+                else systemd_state.timer_status.title()
+            ),
+            "next_poll_at": systemd_state.next_poll_at.isoformat()
+            if systemd_state.next_poll_at is not None
+            else None,
+        },
+        "service": {
+            "status": systemd_state.service_status,
+            "last_result": systemd_state.last_service_result,
+        },
+        "lock": {"status": lock_status},
+        "latest_completed": latest_completed,
+        "issues": issues,
+    }
+
+
 def dashboard_status(
-    config_path: Path, filters: DashboardFilters = DashboardFilters()
+    config_path: Path,
+    filters: DashboardFilters = DashboardFilters(),
+    *,
+    systemd: SystemdReader | None = None,
+    lock_probe: LockProbe | None = None,
+    clock: SchedulerClock | None = None,
 ) -> dict[str, object]:
     config = _config(config_path)
     if config.ledger is None:
@@ -351,12 +476,15 @@ def dashboard_status(
     if config.ledger is None:
         poll_run_status = "unavailable"
         poll_runs = []
+        latest_poll = None
     else:
         try:
             poll_runs = list_poll_runs(config.ledger)
+            latest_poll = latest_completed_poll(config.ledger)
         except LedgerUnavailableError:
             poll_run_status = "unavailable"
             poll_runs = []
+            latest_poll = None
         else:
             poll_run_status = "available"
     all_item_rows = _progress_rows(config, progress, DashboardFilters())
@@ -444,8 +572,16 @@ def dashboard_status(
     if not config.available:
         config_status = "unavailable"
     item_rows = _progress_rows(config, progress, filters)
+    scheduler = _scheduler_status(
+        config,
+        latest_poll,
+        poll_run_status,
+        systemd or LocalSystemd(),
+        lock_probe or is_lock_active,
+        clock or (lambda: datetime.now(timezone.utc)),
+    )
     overall_status = _overall_status(config, sources, storage)
-    if overall_status == "healthy" and poll_run_status != "available":
+    if overall_status == "healthy" and scheduler["status"] != "healthy":
         overall_status = "degraded"
     return {
         "config": {"status": config_status, "issues": list(config.issues)},
@@ -483,6 +619,7 @@ def dashboard_status(
                 for run in poll_runs
             ],
         },
+        "scheduler": scheduler,
     }
 
 
@@ -496,6 +633,19 @@ def _render_dashboard(status: dict[str, object]) -> str:
     active_filters = cast(dict[str, str], items["filters"])
     poll_runs = cast(dict[str, object], status["poll_runs"])
     poll_rows = cast(list[dict[str, object]], poll_runs["rows"])
+    scheduler = cast(dict[str, object], status["scheduler"])
+    timer = cast(dict[str, object], scheduler["timer"])
+    service = cast(dict[str, object], scheduler["service"])
+    lock_state = cast(dict[str, object], scheduler["lock"])
+    latest_poll = scheduler["latest_completed"]
+    latest_poll_card = (
+        "<p>Latest completed: "
+        f"{html.escape(str(cast(dict[str, object], latest_poll)['finished_at']))} "
+        f"({html.escape(str(cast(dict[str, object], latest_poll)['age_seconds']))} seconds ago, "
+        f"{html.escape(str(cast(dict[str, object], latest_poll)['outcome']))})</p>"
+        if latest_poll is not None
+        else "<p>Latest completed: unavailable</p>"
+    )
 
     source_cards = []
     for source in sources:
@@ -607,6 +757,14 @@ dt {{ font-weight: 600; }}
 <p>Overall: <strong>{html.escape(str(overall["status"]))}</strong></p>
 <p>Configuration: <strong>{html.escape(str(config["status"]))}</strong></p>
 <h2>Operational storage</h2><ul>{storage_cards}</ul>
+<section>
+<h2>Scheduler</h2>
+<p><strong>{html.escape(str(scheduler["state_label"]))}</strong></p>
+<p>Timer: {html.escape(str(timer["label"]))}; next scheduled: {html.escape(str(timer["next_poll_at"]))}</p>
+<p>Last service result: {html.escape(str(service["last_result"]))}</p>
+<p>Lock: {html.escape(str(lock_state["status"]))}</p>
+{latest_poll_card}
+</section>
 </header>
 <main>
 <h2>Source Inboxes</h2>
@@ -647,8 +805,14 @@ class DashboardServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_class: type[BaseHTTPRequestHandler],
         config_path: Path,
+        systemd: SystemdReader,
+        lock_probe: LockProbe,
+        clock: SchedulerClock,
     ) -> None:
         self.config_path = config_path
+        self.systemd = systemd
+        self.lock_probe = lock_probe
+        self.clock = clock
         super().__init__(server_address, handler_class)
 
 
@@ -695,7 +859,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             search=parameter("search"),
             sort=parameter("sort", "newest"),
         )
-        status = dashboard_status(self.server.config_path, filters)
+        status = dashboard_status(
+            self.server.config_path,
+            filters,
+            systemd=self.server.systemd,
+            lock_probe=self.server.lock_probe,
+            clock=self.server.clock,
+        )
         if path == "/api/status":
             body = json.dumps(status, separators=(",", ":")).encode("utf-8")
             content_type = "application/json; charset=utf-8"
@@ -727,9 +897,24 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         return
 
 
-def create_dashboard_server(config_path: Path, host: str, port: int) -> DashboardServer:
+def create_dashboard_server(
+    config_path: Path,
+    host: str,
+    port: int,
+    *,
+    systemd: SystemdReader | None = None,
+    lock_probe: LockProbe | None = None,
+    clock: SchedulerClock | None = None,
+) -> DashboardServer:
     server_type = _DashboardIPv6Server if ":" in host else DashboardServer
-    return server_type((host, port), _DashboardHandler, config_path)
+    return server_type(
+        (host, port),
+        _DashboardHandler,
+        config_path,
+        systemd or LocalSystemd(),
+        lock_probe or is_lock_active,
+        clock or (lambda: datetime.now(timezone.utc)),
+    )
 
 
 def serve_dashboard(

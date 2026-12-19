@@ -174,6 +174,16 @@ def parse_instant(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def parse_unix_microseconds(value: str | None) -> datetime | None:
+    if value is None or value in {"", "n/a"}:
+        return None
+    try:
+        microseconds = int(value)
+    except ValueError:
+        return None
+    return datetime.fromtimestamp(microseconds / 1_000_000, timezone.utc)
+
+
 def whatsapp_filename_time(filename: str) -> datetime | None:
     stem = Path(filename).stem
     match = _WHATSAPP_TIMESTAMP.fullmatch(stem)

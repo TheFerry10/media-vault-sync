@@ -19,3 +19,8 @@ def exclusive_lock(path: Path) -> Iterator[bool]:
             yield True
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def is_lock_active(path: Path) -> bool:
+    with exclusive_lock(path) as acquired:
+        return not acquired

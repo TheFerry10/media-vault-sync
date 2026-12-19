@@ -6,9 +6,9 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
@@ -24,13 +24,28 @@ from media_vault_sync.domain import (
     TransientTransferError,
 )
 from media_vault_sync.ledger import Ledger, list_poll_runs
+from media_vault_sync.locking import exclusive_lock, is_lock_active
 from media_vault_sync.pipeline import Cloud, list_items, run_once
 from media_vault_sync.poll import PollConfig, poll_once
+from media_vault_sync.systemd import SystemdReader, SystemdState
 
 
 @contextmanager
-def _running_dashboard(config: Path) -> Iterator[str]:
-    server = create_dashboard_server(config, "127.0.0.1", 0)
+def _running_dashboard(
+    config: Path,
+    *,
+    systemd: SystemdReader | None = None,
+    lock_probe: Callable[[Path], bool] | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> Iterator[str]:
+    server = create_dashboard_server(
+        config,
+        "127.0.0.1",
+        0,
+        systemd=systemd,
+        lock_probe=lock_probe,
+        clock=clock,
+    )
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -96,6 +111,14 @@ class NoCloud:
 
     def publish_backup(self, pending: str, destination: str) -> None:
         raise AssertionError("dashboard polling test must not publish a backup")
+
+
+class FakeSystemd:
+    def __init__(self, state: SystemdState) -> None:
+        self.state = state
+
+    def read(self) -> SystemdState:
+        return self.state
 
 
 class MemoryCloud:
@@ -966,6 +989,323 @@ def test_dashboard_marks_read_only_staging_as_unavailable(
 
     assert document["storage"]["staging"]["status"] == "unavailable"
     assert document["overall"]["status"] == "degraded"
+
+
+def test_dashboard_shows_enabled_timer_and_idle_recent_poll(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    finished = datetime(2024, 3, 4, 12, 25, tzinfo=timezone.utc)
+    with Ledger(ledger) as database:
+        database.start_poll_run("recent-run", finished)
+        database.finish_poll_run(
+            "recent-run",
+            finished,
+            seen=2,
+            waiting=0,
+            published=2,
+            failed=0,
+            outcome="completed",
+            diagnostic="completed_cleanly",
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled",
+            datetime(2024, 3, 4, 12, 45, tzinfo=timezone.utc),
+            True,
+            "available",
+            "success",
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            scheduler = json.loads(response.read())["scheduler"]
+
+    assert scheduler["status"] == "healthy"
+    assert scheduler["state"] == "idle"
+    assert scheduler["state_label"] == "Idle"
+    assert scheduler["timer"]["status"] == "enabled"
+    assert scheduler["timer"]["label"] == "Scheduled"
+    assert scheduler["service"]["last_result"] == "success"
+    assert scheduler["latest_completed"]["id"] == "recent-run"
+    assert scheduler["latest_completed"]["age_seconds"] == 300
+    assert scheduler["lock"]["status"] == "unlocked"
+    assert "running" not in scheduler["state_label"].casefold()
+
+
+@pytest.mark.parametrize(
+    (
+        "timer_status",
+        "service_status",
+        "service_result",
+        "completed_age_minutes",
+        "expected_status",
+        "expected_state",
+    ),
+    [
+        ("disabled", "available", "success", 1, "disabled", "disabled"),
+        ("available", "available", "success", 1, "disabled", "disabled"),
+        ("unavailable", "unavailable", None, 1, "unavailable", "unavailable"),
+        ("enabled", "available", "exit-code", 1, "failed", "failed"),
+        ("enabled", "available", "success", 31, "warning", "overdue"),
+        ("enabled", "available", "success", 5, "healthy", "idle"),
+    ],
+)
+def test_dashboard_assembles_scheduler_states_independently(
+    tmp_path: Path,
+    timer_status: str,
+    service_status: str,
+    service_result: str | None,
+    completed_age_minutes: int,
+    expected_status: str,
+    expected_state: str,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger_path = tmp_path / "ledger.sqlite"
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    finished = now - timedelta(minutes=completed_age_minutes)
+    with Ledger(ledger_path) as database:
+        database.start_poll_run("latest-run", finished)
+        database.finish_poll_run(
+            "latest-run",
+            finished,
+            seen=1,
+            waiting=0,
+            published=1,
+            failed=0,
+            outcome="completed",
+            diagnostic="completed_cleanly",
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger_path)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    systemd = FakeSystemd(
+        SystemdState(
+            timer_status,
+            now.replace(minute=45),
+            timer_status == "enabled",
+            service_status,
+            service_result,
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert document["scheduler"]["status"] == expected_status
+    assert document["scheduler"]["state"] == expected_state
+    assert document["sources"][0]["status"] == "healthy"
+    if timer_status == "unavailable":
+        assert document["overall"]["status"] == "degraded"
+
+
+def test_dashboard_marks_active_lock_as_poll_active_with_latest_poll_visible(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    finished = datetime(2024, 3, 4, 12, 29, tzinfo=timezone.utc)
+    with Ledger(ledger) as database:
+        database.start_poll_run("recent-run", finished)
+        database.finish_poll_run(
+            "recent-run",
+            finished,
+            seen=3,
+            waiting=0,
+            published=2,
+            failed=1,
+            outcome="completed",
+            diagnostic="completed_with_item_failures",
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled", now.replace(minute=45), True, "available", "success", ()
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: True,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            scheduler = json.loads(response.read())["scheduler"]
+
+    assert scheduler["state"] == "active"
+    assert scheduler["state_label"] == "Poll active"
+    assert scheduler["latest_completed"]["id"] == "recent-run"
+    assert scheduler["latest_completed"]["diagnostic"] == (
+        "completed_with_item_failures"
+    )
+    assert scheduler["status"] == "healthy"
+
+
+def test_dashboard_does_not_call_enabled_but_inactive_timer_scheduled(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    with Ledger(ledger):
+        pass
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled",
+            None,
+            False,
+            "available",
+            "success",
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            scheduler = json.loads(response.read())["scheduler"]
+
+    assert scheduler["timer"]["status"] == "enabled"
+    assert scheduler["timer"]["label"] == "Enabled, not scheduled"
+    assert scheduler["state"] == "unavailable"
+
+
+def test_scheduler_finds_completed_poll_beyond_recent_run_limit(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    completed_at = now - timedelta(minutes=5)
+    with Ledger(ledger) as database:
+        database.start_poll_run("older-completed", completed_at)
+        database.finish_poll_run(
+            "older-completed",
+            completed_at,
+            seen=1,
+            waiting=0,
+            published=1,
+            failed=0,
+            outcome="completed",
+            diagnostic="completed_cleanly",
+        )
+        for index in range(55):
+            overlap_at = now - timedelta(seconds=55 - index)
+            run_id = f"overlap-{index}"
+            database.start_poll_run(run_id, overlap_at)
+            database.finish_poll_run(
+                run_id,
+                overlap_at,
+                seen=0,
+                waiting=0,
+                published=0,
+                failed=0,
+                outcome="overlap",
+                diagnostic="another_poll_active",
+            )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled",
+            now + timedelta(minutes=5),
+            True,
+            "available",
+            "success",
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert all(row["id"] != "older-completed" for row in document["poll_runs"]["rows"])
+    assert document["scheduler"]["latest_completed"]["id"] == "older-completed"
+    assert document["scheduler"]["status"] == "healthy"
+
+
+def test_lock_probe_uses_acquisition_not_persistent_file_existence(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / "ledger.sqlite.lock"
+    lock_path.touch()
+
+    assert not is_lock_active(lock_path)
+    with exclusive_lock(lock_path) as acquired:
+        assert acquired
+        assert is_lock_active(lock_path)
 
 
 def test_dashboard_displays_latest_fifty_poll_runs_newest_first(
