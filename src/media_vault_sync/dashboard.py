@@ -584,6 +584,8 @@ def dashboard_status(
     if overall_status == "healthy" and scheduler["status"] != "healthy":
         overall_status = "degraded"
     return {
+        "version": 1,
+        "contract": "media-vault-sync-dashboard-status",
         "config": {"status": config_status, "issues": list(config.issues)},
         "overall": {
             "status": overall_status,
@@ -639,12 +641,12 @@ def _render_dashboard(status: dict[str, object]) -> str:
     lock_state = cast(dict[str, object], scheduler["lock"])
     latest_poll = scheduler["latest_completed"]
     latest_poll_card = (
-        "<p>Latest completed: "
+        "<p data-latest-poll>Latest completed: "
         f"{html.escape(str(cast(dict[str, object], latest_poll)['finished_at']))} "
         f"({html.escape(str(cast(dict[str, object], latest_poll)['age_seconds']))} seconds ago, "
         f"{html.escape(str(cast(dict[str, object], latest_poll)['outcome']))})</p>"
         if latest_poll is not None
-        else "<p>Latest completed: unavailable</p>"
+        else "<p data-latest-poll>Latest completed: unavailable</p>"
     )
 
     source_cards = []
@@ -749,20 +751,24 @@ header, article {{ border: 1px solid #8886; border-radius: .75rem; padding: 1rem
 .path {{ overflow-wrap: anywhere; font-family: ui-monospace, monospace; }}
 dl {{ display: grid; grid-template-columns: max-content 1fr; gap: .35rem 1rem; }}
 dt {{ font-weight: 600; }}
+.refresh-status {{ margin: .5rem 0; }}
+.stale {{ color: #b45309; }}
 </style>
 </head>
 <body>
 <header>
 <h1>Media Vault Sync</h1>
-<p>Overall: <strong>{html.escape(str(overall["status"]))}</strong></p>
-<p>Configuration: <strong>{html.escape(str(config["status"]))}</strong></p>
-<h2>Operational storage</h2><ul>{storage_cards}</ul>
+<p id="last-refresh" class="refresh-status">Last synchronized: initial page load</p>
+<button id="refresh-dashboard" type="button">Refresh now</button>
+<p>Overall: <strong data-overall>{html.escape(str(overall["status"]))}</strong></p>
+<p>Configuration: <strong data-config-status>{html.escape(str(config["status"]))}</strong></p>
+<h2>Operational storage</h2><ul data-storage>{storage_cards}</ul>
 <section>
 <h2>Scheduler</h2>
-<p><strong>{html.escape(str(scheduler["state_label"]))}</strong></p>
-<p>Timer: {html.escape(str(timer["label"]))}; next scheduled: {html.escape(str(timer["next_poll_at"]))}</p>
-<p>Last service result: {html.escape(str(service["last_result"]))}</p>
-<p>Lock: {html.escape(str(lock_state["status"]))}</p>
+<p><strong data-scheduler-state>{html.escape(str(scheduler["state_label"]))}</strong></p>
+<p>Timer: <span data-timer>{html.escape(str(timer["label"]))}</span>; next scheduled: <span data-next-poll>{html.escape(str(timer["next_poll_at"]))}</span></p>
+<p>Last service result: <span data-service-result>{html.escape(str(service["last_result"]))}</span></p>
+<p>Lock: <span data-lock-status>{html.escape(str(lock_state["status"]))}</span></p>
 {latest_poll_card}
 </section>
 </header>
@@ -770,6 +776,7 @@ dt {{ font-weight: 600; }}
 <h2>Source Inboxes</h2>
 <section class="sources">{"".join(source_cards)}</section>
 <h2>Media progress</h2>
+<p data-item-status>Status: {html.escape(str(items["status"]))}</p>
 <form method="get">
 <label>Source <input name="source" value="{html.escape(active_filters["source"])}"></label>
 <label>State <input name="state" value="{html.escape(active_filters["state"])}"></label>
@@ -780,18 +787,193 @@ dt {{ font-weight: 600; }}
 </select></label>
 <button type="submit">Apply</button>
 </form>
-<table>
+<table class="media-progress">
 <thead><tr><th>Source</th><th>Relative path</th><th>State</th><th>Last change</th><th>Attempts</th><th>Failure</th><th>Cloud archive destination</th><th>History</th></tr></thead>
 <tbody>{"".join(media_rows)}</tbody>
 </table>
 <h2>Recent poll runs</h2>
-<p>Status: {html.escape(str(poll_runs["status"]))}</p>
-<table>
+<p data-poll-status>Status: {html.escape(str(poll_runs["status"]))}</p>
+<table class="poll-runs">
 <thead><tr><th>Run ID</th><th>Started</th><th>Finished</th><th>Outcome</th><th>Seen</th><th>Waiting</th><th>Published</th><th>Failed</th><th>Summary</th></tr></thead>
 <tbody>{recent_runs}</tbody>
 </table>
 </main>
-<footer><h2>Configuration issues</h2><ul>{issue_list}</ul></footer>
+<footer><h2>Configuration issues</h2><ul data-config-issues>{issue_list}</ul></footer>
+<script>
+(() => {{
+  const endpoint = "/api/status";
+  const form = document.querySelector("main form");
+  const indicator = document.getElementById("last-refresh");
+  let refreshing = false;
+
+  function refreshUrl() {{
+    const values = new URLSearchParams(new FormData(form));
+    return `${{endpoint}}?${{values.toString()}}`;
+  }}
+
+  async function refreshStatus() {{
+    if (refreshing) return;
+    refreshing = true;
+    indicator.classList.remove("stale");
+    indicator.textContent = "Synchronizing...";
+    try {{
+      const response = await fetch(refreshUrl(), {{ cache: "no-store" }});
+      if (!response.ok) throw new Error(`HTTP ${{response.status}}`);
+      const status = await response.json();
+      validateStatus(status);
+      applyStatus(status);
+      indicator.textContent = `Last synchronized: ${{new Date().toLocaleString()}}`;
+    }} catch (error) {{
+      indicator.classList.add("stale");
+      indicator.textContent = `Refresh failed; showing stale data: ${{error.message}}`;
+    }} finally {{
+      refreshing = false;
+    }}
+  }}
+
+  function replaceChildren(selector, rows) {{
+    const body = document.querySelector(selector);
+    body.replaceChildren(...rows);
+  }}
+
+  function cell(value, className = "") {{
+    const item = document.createElement("td");
+    item.textContent = value == null ? "None" : String(value);
+    if (className) item.className = className;
+    return item;
+  }}
+
+  function validateStatus(status) {{
+    if (status.version !== 1 ||
+        status.contract !== "media-vault-sync-dashboard-status" ||
+        !Array.isArray(status.sources) ||
+        !status.items || !Array.isArray(status.items.rows) ||
+        !status.poll_runs || !Array.isArray(status.poll_runs.rows) ||
+        !status.storage || !status.config || !status.overall ||
+        !status.scheduler || !status.scheduler.timer ||
+        !status.scheduler.service || !status.scheduler.lock) {{
+      throw new Error("Incompatible status contract");
+    }}
+  }}
+
+  function buildView(status) {{
+    const sourceCards = status.sources.map(source => {{
+      const article = document.createElement("article");
+      const title = document.createElement("h2");
+      title.textContent = source.id;
+      const path = document.createElement("p");
+      path.className = "path";
+      path.textContent = source.path;
+      const state = document.createElement("p");
+      state.textContent = source.status;
+      const details = document.createElement("dl");
+      [
+        ["Exists", source.exists],
+        ["Directory", source.directory],
+        ["Readable", source.readable],
+        ["Media files", source.media_files]
+      ].forEach(([label, value]) => {{
+        const term = document.createElement("dt");
+        term.textContent = label;
+        const detail = document.createElement("dd");
+        detail.textContent = value == null ? "None" : String(value);
+        details.append(term, detail);
+      }});
+      article.append(title, path, state, details);
+      return article;
+    }});
+    const mediaRows = status.items.rows.map(row => {{
+      const element = document.createElement("tr");
+      const history = document.createElement("td");
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = `${{row.attempt_count}} attempt(s)`;
+      const attempts = document.createElement("ol");
+      for (const attempt of row.attempts) {{
+        const attemptItem = document.createElement("li");
+        attemptItem.textContent =
+          `Attempt ${{attempt.number}}: ${{attempt.state_label}} at ${{attempt.changed_at}}`;
+        const changes = document.createElement("ul");
+        for (const change of attempt.history) {{
+          const changeItem = document.createElement("li");
+          changeItem.textContent =
+            `${{change.state_label}} at ${{change.changed_at}}`;
+          changes.append(changeItem);
+        }}
+        attemptItem.append(changes);
+        attempts.append(attemptItem);
+      }}
+      details.append(summary, attempts);
+      history.append(details);
+      element.append(
+        cell(row.source_id), cell(row.relative_path, "path"),
+        cell(row.state_label), cell(row.changed_at),
+        cell(row.attempt_count), cell(row.failure),
+        cell(row.destination, "path"), history
+      );
+      return element;
+    }});
+
+    const pollRows = status.poll_runs.rows.map(run => {{
+      const element = document.createElement("tr");
+      element.append(
+        cell(run.id, "path"), cell(run.started_at), cell(run.finished_at),
+        cell(run.outcome), cell(run.seen), cell(run.waiting),
+        cell(run.published), cell(run.failed), cell(run.diagnostic)
+      );
+      return element;
+    }});
+
+    const storageRows = Object.entries(status.storage).map(([name, value]) => {{
+      const item = document.createElement("li");
+      item.textContent = `${{name}}: ${{value.status}} (operational storage)`;
+      return item;
+    }});
+    const issues = status.config.issues.map(message => {{
+      const item = document.createElement("li");
+      item.textContent = message;
+      return item;
+    }});
+    return {{ sourceCards, mediaRows, pollRows, storageRows, issues }};
+  }}
+
+  function applyStatus(status) {{
+    const view = buildView(status);
+    replaceChildren(".sources", view.sourceCards);
+    replaceChildren("table.media-progress tbody", view.mediaRows);
+    replaceChildren("table.poll-runs tbody", view.pollRows);
+    replaceChildren("[data-storage]", view.storageRows);
+    replaceChildren("[data-config-issues]", view.issues);
+    document.querySelector("[data-poll-status]").textContent =
+      `Status: ${{status.poll_runs.status}}`;
+    document.querySelector("[data-overall]").textContent = status.overall.status;
+    document.querySelector("[data-config-status]").textContent = status.config.status;
+    document.querySelector("[data-scheduler-state]").textContent =
+      status.scheduler.state_label;
+    document.querySelector("[data-timer]").textContent = status.scheduler.timer.label;
+    document.querySelector("[data-next-poll]").textContent =
+      status.scheduler.timer.next_poll_at;
+    document.querySelector("[data-service-result]").textContent =
+      status.scheduler.service.last_result;
+    document.querySelector("[data-lock-status]").textContent =
+      status.scheduler.lock.status;
+    const latest = status.scheduler.latest_completed;
+    document.querySelector("[data-latest-poll]").textContent = latest
+      ? `Latest completed: ${{latest.finished_at}} (${{latest.age_seconds}} seconds ago, ${{latest.outcome}})`
+      : "Latest completed: unavailable";
+    document.querySelector("[data-item-status]").textContent =
+      `Status: ${{status.items.status}}`;
+  }}
+
+  form.addEventListener("submit", event => {{
+    event.preventDefault();
+    refreshStatus();
+  }});
+  document.getElementById("refresh-dashboard")
+    .addEventListener("click", refreshStatus);
+  window.setInterval(refreshStatus, 5000);
+}})();
+</script>
 </body>
 </html>
 """
@@ -878,8 +1060,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-            "form-action 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "connect-src 'self'; base-uri 'none'; form-action 'none'",
         )
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")

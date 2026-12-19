@@ -169,6 +169,13 @@ an enabled timer with no sufficiently recent completion becomes Overdue after
 about 30 minutes. A held lock is shown as Poll active while completed history
 and item-level failures remain visible separately.
 
+The dashboard status response is versioned and refreshed in place about every
+5 seconds. The page shows the last successful synchronization time and
+provides a manual Refresh now control that uses the same read-only endpoint.
+Source, item, scheduler, and poll-run sections update without navigating,
+duplicating rows, or clearing filters. If refresh fails or the response schema
+is incompatible, the previously valid view remains visible and is marked stale.
+
 ## Development
 
 CI runs the lint, formatting, type, and test checks on pull requests and

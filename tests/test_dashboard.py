@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -680,6 +682,50 @@ def test_dashboard_cli_reports_invalid_network_options(
     assert message in capsys.readouterr().err
 
 
+def test_dashboard_exposes_versioned_contract_and_refresh_controls(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    with Ledger(ledger):
+        pass
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+        with urllib.request.urlopen(f"{url}/") as response:
+            page = response.read().decode()
+
+    assert document["version"] == 1
+    assert document["contract"] == "media-vault-sync-dashboard-status"
+    assert set(document) >= {
+        "config",
+        "overall",
+        "sources",
+        "storage",
+        "items",
+        "poll_runs",
+        "scheduler",
+    }
+    assert "/api/status" in page
+    assert "5000" in page
+    assert 'id="refresh-dashboard"' in page
+    assert 'id="last-refresh"' in page
+    assert "fetch(" in page
+    assert "<script" in page
+    assert "<link" not in page
+
+
 def test_dashboard_reports_partial_source_health_without_sensitive_details(
     tmp_path: Path,
 ) -> None:
@@ -793,13 +839,300 @@ def test_dashboard_html_is_self_contained_and_never_mutates_local_state(
     assert error.value.code == 405
     assert "Phone-1" in page
     assert str(inbox) in page
-    assert "<script" not in page
+    assert "<script" in page
     assert "<link" not in page
     assert content_security_policy is not None
     assert "default-src 'none'" in content_security_policy
+    assert "connect-src 'self'" in content_security_policy
     assert {
         path: (path.stat().st_mtime_ns, path.stat().st_size) for path in unchanged
     } == unchanged
+
+
+def test_dashboard_refresh_endpoint_is_read_only_across_repeated_requests(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "photo.jpg").write_bytes(b"media")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "ledger.sqlite"
+    with Ledger(ledger):
+        pass
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    unchanged = (ledger.stat().st_mtime_ns, ledger.stat().st_size, ledger.read_bytes())
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled",
+            datetime.now(timezone.utc),
+            True,
+            "available",
+            "success",
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+    ) as url:
+        versions = []
+        for _ in range(3):
+            with urllib.request.urlopen(f"{url}/api/status") as response:
+                versions.append(json.loads(response.read())["version"])
+
+    assert versions == [1, 1, 1]
+    assert (
+        ledger.stat().st_mtime_ns,
+        ledger.stat().st_size,
+        ledger.read_bytes(),
+    ) == unchanged
+
+
+def test_dashboard_failed_refresh_contract_preserves_stale_data(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text("[sources]\n")
+
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/") as response:
+            page = response.read().decode()
+
+    assert "<script src=" not in page
+    assert "https://" not in page
+    assert "http://" not in page
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_dashboard_executes_auto_manual_and_stale_refresh_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text("[sources]\n")
+    with _running_dashboard(config) as url:
+        with urllib.request.urlopen(f"{url}/") as response:
+            page = response.read().decode()
+
+    script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+    status = {
+        "version": 1,
+        "contract": "media-vault-sync-dashboard-status",
+        "config": {"status": "available", "issues": []},
+        "overall": {"status": "healthy"},
+        "sources": [
+            {
+                "id": "Phone-1",
+                "path": "/safe/inbox",
+                "exists": True,
+                "directory": True,
+                "readable": True,
+                "media_files": 1,
+                "status": "healthy",
+            }
+        ],
+        "storage": {
+            "staging": {"status": "available"},
+            "ledger": {"status": "available"},
+        },
+        "items": {
+            "status": "available",
+            "rows": [
+                {
+                    "source_id": "Phone-1",
+                    "relative_path": "photo.jpg",
+                    "state_label": "Published",
+                    "changed_at": "2024-03-04T12:30:00+00:00",
+                    "attempt_count": 1,
+                    "failure": None,
+                    "destination": "archive/photo.jpg",
+                    "attempts": [
+                        {
+                            "number": 1,
+                            "state_label": "Published",
+                            "changed_at": "2024-03-04T12:30:00+00:00",
+                            "history": [
+                                {
+                                    "state_label": "Staging",
+                                    "changed_at": "2024-03-04T12:30:00+00:00",
+                                },
+                                {
+                                    "state_label": "Published",
+                                    "changed_at": "2024-03-04T12:30:00+00:00",
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+        "poll_runs": {"status": "available", "rows": []},
+        "scheduler": {
+            "state_label": "Idle",
+            "timer": {
+                "label": "Scheduled",
+                "next_poll_at": "2024-03-04T12:45:00+00:00",
+            },
+            "service": {"last_result": "success"},
+            "lock": {"status": "unlocked"},
+            "latest_completed": None,
+        },
+    }
+    harness = f"""
+class FakeElement {{
+  constructor(tag = "") {{
+    this.tag = tag;
+    this.children = [];
+    this.listeners = {{}};
+    this.textContent = "";
+    this.className = "";
+    this.classList = {{
+      values: new Set(),
+      add: value => this.classList.values.add(value),
+      remove: value => this.classList.values.delete(value)
+    }};
+  }}
+  append(...children) {{ this.children.push(...children); }}
+  replaceChildren(...children) {{ this.children = children; }}
+  addEventListener(name, listener) {{ this.listeners[name] = listener; }}
+}}
+const selectors = {{}};
+[
+  "main form", ".sources", "table.media-progress tbody",
+  "table.poll-runs tbody", "[data-storage]", "[data-config-issues]"
+].forEach(selector => selectors[selector] = new FakeElement());
+[
+  "last-refresh", "refresh-dashboard", "poll-status", "overall",
+  "config-status", "scheduler-state", "timer", "next-poll",
+  "service-result", "lock-status", "latest-poll", "item-status"
+].forEach(id => selectors[id] = new FakeElement());
+global.document = {{
+  querySelector: selector => {{
+    const alias = {{
+      "[data-poll-status]": "poll-status",
+      "[data-overall]": "overall",
+      "[data-config-status]": "config-status",
+      "[data-scheduler-state]": "scheduler-state",
+      "[data-timer]": "timer",
+      "[data-next-poll]": "next-poll",
+      "[data-service-result]": "service-result",
+      "[data-lock-status]": "lock-status",
+      "[data-latest-poll]": "latest-poll",
+      "[data-item-status]": "item-status"
+    }}[selector];
+    return selectors[alias || selector];
+  }},
+  getElementById: id => selectors[id],
+  createElement: tag => new FakeElement(tag)
+}};
+global.FormData = class {{
+  *[Symbol.iterator]() {{
+    yield ["source", "Phone-1"];
+    yield ["state", "published"];
+    yield ["search", "photo"];
+    yield ["sort", "newest"];
+  }}
+}};
+let interval;
+global.window = {{ setInterval: callback => (interval = callback, 5000) }};
+const validStatus = {json.dumps(status)};
+const malformedStatus = JSON.parse(JSON.stringify(validStatus));
+malformedStatus.items.rows[0].attempts = null;
+let fetchCount = 0;
+const fetchUrls = [];
+global.fetch = async url => {{
+  fetchUrls.push(url);
+  fetchCount += 1;
+  if (fetchCount === 3) {{
+    return {{ ok: true, status: 200, json: async () => malformedStatus }};
+  }}
+  if (fetchCount === 4) throw new Error("offline");
+  return {{ ok: true, status: 200, json: async () => validStatus }};
+}};
+{script}
+(async () => {{
+  await interval();
+  await selectors["refresh-dashboard"].listeners.click();
+  if (fetchCount !== 2) throw new Error("manual refresh did not fetch");
+  if (!fetchUrls.every(url => url.startsWith("/api/status?source=Phone-1"))) {{
+    throw new Error("filters were lost");
+  }}
+  if (selectors[".sources"].children.length !== 1) {{
+    throw new Error("source rows duplicated");
+  }}
+  const stableChildren = selectors["table.media-progress tbody"].children.slice();
+  await interval();
+  if (selectors["table.media-progress tbody"].children[0] !== stableChildren[0]) {{
+    throw new Error("malformed refresh replaced valid data");
+  }}
+  await interval();
+  if (!selectors["last-refresh"].textContent.includes("stale data")) {{
+    throw new Error("stale refresh was not visible");
+  }}
+}})().catch(error => {{ console.error(error); process.exit(1); }});
+"""
+    subprocess.run(
+        ["node", "-e", harness],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_dashboard_partial_ledger_failure_preserves_other_sections(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    ledger = tmp_path / "broken.sqlite"
+    ledger.write_text("not sqlite")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f"staging = {str(staging)!r}\n"
+        f"ledger = {str(ledger)!r}\n"
+        "[sources]\n"
+        f'Phone-1 = "{inbox}"\n'
+    )
+    now = datetime(2024, 3, 4, 12, 30, tzinfo=timezone.utc)
+    systemd = FakeSystemd(
+        SystemdState(
+            "enabled",
+            now + timedelta(minutes=15),
+            True,
+            "available",
+            "success",
+            (),
+        )
+    )
+
+    with _running_dashboard(
+        config,
+        systemd=systemd,
+        lock_probe=lambda path: False,
+        clock=lambda: now,
+    ) as url:
+        with urllib.request.urlopen(f"{url}/api/status") as response:
+            document = json.loads(response.read())
+
+    assert document["items"]["status"] == "unavailable"
+    assert document["items"]["rows"] == []
+    assert document["poll_runs"]["status"] == "unavailable"
+    assert document["sources"][0]["exists"] is True
+    assert document["sources"][0]["readable"] is True
+    assert document["scheduler"]["timer"]["label"] == "Scheduled"
+    assert document["scheduler"]["lock"]["status"] == "unlocked"
+    assert document["overall"]["status"] == "degraded"
 
 
 def test_dashboard_shows_missing_configuration_values_as_degraded(
